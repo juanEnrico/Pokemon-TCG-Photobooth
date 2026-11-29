@@ -43,6 +43,13 @@ export interface CardTemplateConfig {
   isCustom?: boolean; // Flag to identify user-created templates
   hideDefaultFrame?: boolean; // When custom overlay has full border graphics
   hideTextOverlay?: boolean; // When uploaded graphic already has fixed text
+  // Trainer-frame text layout (frames with their own artwork; see drawTrainerText)
+  textStyle?: 'full_art' | 'panel'; // full_art: white outlined text over the photo; panel: dark text on a printed text panel
+  nameAlign?: 'left' | 'center';
+  footerLayout?: 'stack3' | 'stack2' | 'line'; // 3 lines, 2 lines, or one line (+ number in footerNumberBox)
+  footerNumberBox?: BoundingBox;
+  footerColor?: string;
+  showCopyright?: boolean; // draw the couple/date copyright line on the bottom rim
 }
 
 export interface PhotoTransform {
@@ -86,6 +93,8 @@ export interface CardState {
   sequenceNumber: string; // e.g. "042/150"
   weddingDate: string; // e.g. "11.05.2026"
   coupleNames: string; // e.g. "Sarah & David"
+  illusLine?: string; // card footer credit, e.g. "Illus. PokéBooth"
+  footerDate?: string; // card footer date; empty = use weddingDate
   photoUrl: string | null;
   photoFilename: string | null;
   photoTransform: PhotoTransform;

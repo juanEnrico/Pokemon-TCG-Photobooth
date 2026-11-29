@@ -9,8 +9,11 @@ import {
   renderCardToCanvas,
   renderSingle4x6PrintSheet,
   renderGangSheetToCanvas,
-  getCachedTemplateImage
+  getCachedTemplateImage,
+  getTemplateOverlayUrl,
+  CARD_PLACEHOLDER_URL
 } from '../utils/canvasRenderer';
+import { CARD_WIDTH_PX, CARD_HEIGHT_PX } from '../utils/cardLogic';
 import { Printer, Download, X, FileImage } from 'lucide-react';
 
 interface PrintModalProps {
@@ -44,15 +47,14 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     const onLoaded = () => {
       if (active) setAssetReadyTick((t) => t + 1);
     };
-    const overlayUrl =
-      template.overlayImageUrl ||
-      (template.id === 'supporter' ? '/templates/supporter_frame.png?v=6' : undefined);
+    const overlayUrl = getTemplateOverlayUrl(template);
     if (overlayUrl) {
       getCachedTemplateImage(overlayUrl, onLoaded);
     }
     if (template.backgroundImageUrl) {
       getCachedTemplateImage(template.backgroundImageUrl, onLoaded);
     }
+    getCachedTemplateImage(CARD_PLACEHOLDER_URL, onLoaded);
     return () => {
       active = false;
     };
@@ -65,11 +67,11 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     const sheetCanvas = sheetCanvasRef.current;
     if (!sheetCanvas) return;
 
-    // Build an offscreen 750x1050 master card directly from the latest photoImage & cardState
+    // Build an offscreen 744x1040 (63 x 88 mm) master card directly from the latest photoImage & cardState
     if (!masterCardCanvasRef.current) {
       masterCardCanvasRef.current = document.createElement('canvas');
-      masterCardCanvasRef.current.width = 750;
-      masterCardCanvasRef.current.height = 1050;
+      masterCardCanvasRef.current.width = CARD_WIDTH_PX;
+      masterCardCanvasRef.current.height = CARD_HEIGHT_PX;
     }
 
     const masterCanvas = masterCardCanvasRef.current;

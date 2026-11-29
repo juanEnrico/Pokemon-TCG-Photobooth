@@ -6,7 +6,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import templateConfigData from './config/templates.json';
 import { CardState, CardTemplateConfig, RenderedCardRecord, TemplateId } from './types/card';
-import { generateCardFilename } from './utils/cardLogic';
+import { generateCardFilename, nextCardNumber, CARD_WIDTH_PX, CARD_HEIGHT_PX } from './utils/cardLogic';
 import { renderCardToCanvas } from './utils/canvasRenderer';
 import { CardCanvas } from './components/CardCanvas';
 import { OperatorPanel } from './components/OperatorPanel';
@@ -25,6 +25,12 @@ import { broadcastDisplayMessage, subscribeDisplaySync } from './utils/displaySy
 import { openSeparateGuestWindow } from './utils/windowUtils';
 
 const builtInTemplates = templateConfigData.templates as CardTemplateConfig[];
+
+// Auto-load only photos taken since the operator screen opened; older files in
+// ./incoming_photos (previous sessions, demo files) leave the default card art showing.
+const SESSION_STARTED_AT = Date.now();
+const isFromThisSession = (photo: { timestamp?: number }) =>
+  typeof photo.timestamp === 'number' && photo.timestamp >= SESSION_STARTED_AT - 2000;
 
 // Synthesized audio feedback for live countdown and camera shutter
 function playBeep(freq = 880, duration = 0.12) {
@@ -89,14 +95,16 @@ export default function App() {
     guestName: 'Wedding Celebration',
     templateId: 'supporter',
     stage: 'SUPPORTER',
-    hp: 'Bride & Groom',
+    hp: '',
     selectedAttackIndex: 0,
     customAttackDamage: '',
     customAttackDescription: 'Raise your champagne glass. Flip a coin. If heads, this attack does 40 more damage for each guest cheering at the table.',
     flavorText: 'You may play only 1 Supporter card during your turn.',
-    sequenceNumber: '240/198',
+    sequenceNumber: '001/150',
     weddingDate: (typeof window !== 'undefined' && localStorage.getItem('pokebooth_wedding_date')) || '11.05.2026',
     coupleNames: (typeof window !== 'undefined' && localStorage.getItem('pokebooth_couple_names')) || 'Sarah & David Wedding',
+    illusLine: (typeof window !== 'undefined' ? localStorage.getItem('pokebooth_illus_line') : null) ?? 'Illus. PokéBooth',
+    footerDate: '',
     photoUrl: null,
     photoFilename: null,
     photoTransform: {
@@ -193,7 +201,7 @@ export default function App() {
       if (res.ok && contentType && contentType.includes('application/json')) {
         const data = await res.json();
         setTotalPhotosCount(data.totalCount || 0);
-        if (data.latest && data.latest.url && autoLoad && !cardState.isLiveViewActive) {
+        if (data.latest && data.latest.url && isFromThisSession(data.latest) && autoLoad && !cardState.isLiveViewActive) {
           if (data.latest.filename !== cardState.photoFilename) {
             loadImage(data.latest.url, data.latest.filename);
           }
@@ -229,7 +237,7 @@ export default function App() {
       eventSource.onmessage = (event) => {
         try {
           const photo = JSON.parse(event.data);
-          if (photo && photo.url && autoLoad && !cardState.isLiveViewActive) {
+          if (photo && photo.url && isFromThisSession(photo) && autoLoad && !cardState.isLiveViewActive) {
             loadImage(photo.url, photo.filename);
             fetchRecentCards();
           }
@@ -284,7 +292,8 @@ export default function App() {
           combined.push(ct);
         }
       }
-      const filtered = combined.filter((t) => !deletedIds.includes(t.id));
+      // Built-in layouts always stay; only uploaded (custom) layouts can be deleted
+      const filtered = combined.filter((t) => !t.isCustom || !deletedIds.includes(t.id));
       return filtered.length > 0 ? filtered : builtInTemplates;
     });
   }, []);
@@ -347,6 +356,7 @@ export default function App() {
   }, []);
 
   const handleDeleteTemplate = useCallback(async (id: string) => {
+    if (builtInTemplates.some((t) => t.id === id)) return; // built-in layouts can't be deleted
     try {
       await fetch(`/api/templates/${encodeURIComponent(id)}`, { method: 'DELETE' });
     } catch {}
@@ -421,6 +431,19 @@ export default function App() {
     fetchCustomTemplates();
   }, [fetchCustomTemplates]);
 
+  // Switch the card to another layout (from the Layouts window)
+  const handleSelectTemplate = useCallback((id: string) => {
+    const tpl = availableTemplates.find((t) => t.id === id);
+    if (!tpl) return;
+    setCardState((prev) => ({
+      ...prev,
+      templateId: tpl.id,
+      stage: tpl.defaultStage,
+      hp: tpl.defaultHp,
+      selectedAttackIndex: 0
+    }));
+  }, [availableTemplates]);
+
   // Update card state helper
   const handleUpdateState = useCallback((partial: Partial<CardState>) => {
     try {
@@ -429,6 +452,9 @@ export default function App() {
       }
       if (partial.weddingDate !== undefined) {
         localStorage.setItem('pokebooth_wedding_date', partial.weddingDate);
+      }
+      if (partial.illusLine !== undefined) {
+        localStorage.setItem('pokebooth_illus_line', partial.illusLine);
       }
     } catch {}
     setCardState((prev) => ({ ...prev, ...partial }));
@@ -730,8 +756,7 @@ export default function App() {
     if (!dataUrl) return;
 
     const filename = `LIVE_${Date.now()}_${cardState.guestName.replace(/[^a-zA-Z0-9]/g, '_') || 'Guest'}.png`;
-    const nextSeqNum = parseInt(cardState.sequenceNumber.split('/')[0], 10);
-    const nextSequence = `${String((isNaN(nextSeqNum) ? 0 : nextSeqNum) + 1).padStart(3, '0')}/150`;
+    const nextSequence = nextCardNumber(cardState.sequenceNumber);
 
     // 1. Display the captured frame immediately in memory before switching out of live view
     //    (prevents any blank flash or race with network upload/print!)
@@ -859,8 +884,8 @@ export default function App() {
     try {
       // Render a fresh, clean 300 DPI master canvas directly from latest photoImage & cardState
       const exportCanvas = document.createElement('canvas');
-      exportCanvas.width = 750;
-      exportCanvas.height = 1050;
+      exportCanvas.width = CARD_WIDTH_PX;
+      exportCanvas.height = CARD_HEIGHT_PX;
       const exportCtx = exportCanvas.getContext('2d');
       let dataUrl: string;
 
@@ -955,14 +980,7 @@ export default function App() {
         const data = await res.json();
         if (data.photo) {
           loadImage(data.photo.url, data.photo.filename);
-          setCardState((prev) => {
-            const currentSeq = parseInt(prev.sequenceNumber.split('/')[0], 10) || 42;
-            const nextSeq = String(currentSeq + 1).padStart(3, '0');
-            return {
-              ...prev,
-              sequenceNumber: `${nextSeq}/150`
-            };
-          });
+          setCardState((prev) => ({ ...prev, sequenceNumber: nextCardNumber(prev.sequenceNumber) }));
         }
       }
     } catch (err) {
@@ -1094,31 +1112,38 @@ export default function App() {
     });
   }, [cardState, currentTemplate]);
 
-  // Subscribe to messages from secondary screen (PING, GUEST_TRIGGER_SNAP)
+  // Latest values for the sync listener below, so it can stay subscribed once
+  // instead of reconnecting on every state change.
+  const syncRefs = useRef({ cardState, currentTemplate, handleStartCountdown, loadImage });
+  syncRefs.current = { cardState, currentTemplate, handleStartCountdown, loadImage };
+
+  // Subscribe once to messages from the guest screen (PING, GUEST_TRIGGER_SNAP, GUEST_PHOTO_CAPTURED)
   useEffect(() => {
     const unsubscribe = subscribeDisplaySync((msg) => {
+      const r = syncRefs.current;
       if (msg.type === 'PING') {
+        // A guest screen just opened: answer and send the current card straight away
         setIsGuestScreenConnected(true);
         broadcastDisplayMessage('PONG');
         broadcastDisplayMessage('SYNC_STATE', {
-          cardState,
-          template: currentTemplate,
-          photoUrl: cardState.photoUrl
+          cardState: r.cardState,
+          template: r.currentTemplate,
+          photoUrl: r.cardState.photoUrl
         });
       } else if (msg.type === 'PONG') {
         setIsGuestScreenConnected(true);
       } else if (msg.type === 'GUEST_TRIGGER_SNAP') {
-        handleStartCountdown(3);
+        r.handleStartCountdown(3);
       } else if (msg.type === 'GUEST_PHOTO_CAPTURED' && msg.payload?.photoUrl) {
-        loadImage(msg.payload.photoUrl, msg.payload.filename || undefined);
+        r.loadImage(msg.payload.photoUrl, msg.payload.filename || undefined);
       }
     });
 
-    // Check if secondary display is already open
+    // Check if a guest screen is already open
     broadcastDisplayMessage('PING');
 
     return () => unsubscribe();
-  }, [cardState, currentTemplate, handleStartCountdown, loadImage]);
+  }, []);
 
   const handleTriggerPiP = useCallback(async () => {
     try {
@@ -1270,6 +1295,10 @@ export default function App() {
         onDeleteTemplate={handleDeleteTemplate}
         onRestoreTemplates={handleRestoreTemplates}
         currentTemplateId={cardState.templateId}
+        onSelectTemplate={(id) => {
+          handleSelectTemplate(id);
+          setIsTemplateModalOpen(false);
+        }}
       />
 
       <GuestDisplayModal

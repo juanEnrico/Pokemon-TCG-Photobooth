@@ -7,9 +7,11 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import templateConfigData from '../config/templates.json';
 import { CardState, CardTemplateConfig, RenderedCardRecord } from '../types/card';
 import { renderCardToCanvas } from '../utils/canvasRenderer';
+import { CARD_WIDTH_PX, CARD_HEIGHT_PX, CARD_CORNER_RADIUS_CSS } from '../utils/cardLogic';
 import { subscribeDisplaySync, broadcastDisplayMessage } from '../utils/displaySync';
 import { PokemonEnvironmentBackground } from './PokemonEnvironment';
 import { PokemonArenaBackground } from './PokemonArenaBackground';
+import { SkyMeadowBackground } from './SkyMeadowBackground';
 import { DynamicWeatherSystem, WeatherMode } from './DynamicWeatherSystem';
 import { VIRTUAL_BACKGROUNDS } from '../config/virtualBackgrounds';
 import { createCompositedSnapshot } from '../utils/chromaKeyEngine';
@@ -24,6 +26,10 @@ import {
   Palette,
   CloudSun
 } from 'lucide-react';
+
+type BgTheme = 'sky_meadow' | '8bit_overworld' | 'arena';
+const BG_THEMES: BgTheme[] = ['sky_meadow', '8bit_overworld', 'arena'];
+const BG_THEME_LABELS: Record<BgTheme, string> = { sky_meadow: 'SKY', '8bit_overworld': '8-BIT', arena: 'ARENA' };
 
 const defaultTemplates = templateConfigData.templates as CardTemplateConfig[];
 
@@ -121,14 +127,16 @@ export const GuestDisplayScreen: React.FC = () => {
     guestName: 'Wedding Celebration',
     templateId: 'supporter',
     stage: 'SUPPORTER',
-    hp: 'Bride & Groom',
+    hp: '',
     selectedAttackIndex: 0,
     customAttackDamage: '',
     customAttackDescription: 'Raise your champagne glass. Flip a coin. If heads, this attack does 40 more damage for each guest cheering at the table.',
     flavorText: 'You may play only 1 Supporter card during your turn.',
-    sequenceNumber: '240/198',
+    sequenceNumber: '001/150',
     weddingDate: (typeof window !== 'undefined' && localStorage.getItem('pokebooth_wedding_date')) || '11.05.2026',
     coupleNames: (typeof window !== 'undefined' && localStorage.getItem('pokebooth_couple_names')) || 'Sarah & David Wedding',
+    illusLine: (typeof window !== 'undefined' ? localStorage.getItem('pokebooth_illus_line') : null) ?? 'Illus. PokéBooth',
+    footerDate: '',
     photoUrl: null,
     photoFilename: null,
     photoTransform: { zoom: 1.0, panX: 0, panY: 0, rotation: 0 },
@@ -153,7 +161,11 @@ export const GuestDisplayScreen: React.FC = () => {
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [isSynced, setIsSynced] = useState<boolean>(false);
   const [showControls, setShowControls] = useState<boolean>(true);
-  const [bgTheme, setBgTheme] = useState<'8bit_overworld' | 'arena'>('8bit_overworld');
+  // Guest camera: why it isn't running (shown on screen), and a counter to retry it
+  const [cameraStatus, setCameraStatus] = useState<{ state: 'starting' | 'ready' | 'error'; message?: string }>({ state: 'starting' });
+  const [cameraAttempt, setCameraAttempt] = useState(0);
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+  const [bgTheme, setBgTheme] = useState<BgTheme>('sky_meadow');
   const [weatherMode, setWeatherMode] = useState<WeatherMode>('petals');
   const [isPortrait, setIsPortrait] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
@@ -165,8 +177,6 @@ export const GuestDisplayScreen: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const simCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const controlsTimeoutRef = useRef<any>(null);
   const celebrationTimeoutRef = useRef<any>(null);
 
   const [cardDisplaySize, setCardDisplaySize] = useState<{ width: number; height: number }>({
@@ -203,7 +213,7 @@ export const GuestDisplayScreen: React.FC = () => {
       const availW = Math.max(240, rect.width - padX);
       const availH = Math.max(300, rect.height - padY);
 
-      const targetRatio = 750 / 1050; // authentic 5:7 TCG card aspect ratio
+      const targetRatio = CARD_WIDTH_PX / CARD_HEIGHT_PX; // real 63 x 88 mm card aspect ratio
       let w = availW;
       let h = w / targetRatio;
 
@@ -229,13 +239,9 @@ export const GuestDisplayScreen: React.FC = () => {
     };
   }, []);
 
-  // Auto-hide controls bar after 4 seconds of mouse stillness
+  // Controls stay visible at all times (no auto-hide when the cursor is idle)
   const handleMouseMove = useCallback(() => {
     setShowControls(true);
-    if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
-    controlsTimeoutRef.current = setTimeout(() => {
-      setShowControls(false);
-    }, 4000);
   }, []);
 
   // Fullscreen toggle
@@ -321,107 +327,69 @@ export const GuestDisplayScreen: React.FC = () => {
     img.src = url;
   }, []);
 
-  // Camera stream initiation for Guest Screen
+  // Camera stream for the guest screen. Tries the preferred 1080p front camera, then
+  // any camera; on failure shows the reason on screen instead of a fake feed.
   useEffect(() => {
     let stream: MediaStream | null = null;
-    let animId: number;
+    let cancelled = false;
+
+    const explain = (err: unknown): string => {
+      const name = (err as { name?: string })?.name || '';
+      if (name === 'NotAllowedError' || name === 'SecurityError')
+        return 'Camera access is blocked. Click the camera icon in the address bar, allow the camera, then press Retry.';
+      if (name === 'NotReadableError' || name === 'AbortError' || name === 'TrackStartError')
+        return 'The camera is busy in another app or window (for example Teams, Zoom or another PokéBooth tab). Close it, then press Retry.';
+      if (name === 'NotFoundError' || name === 'DevicesNotFoundError')
+        return 'No camera found. Plug in a camera, then press Retry.';
+      return `The camera could not start${name ? ` (${name})` : ''}. Press Retry.`;
+    };
 
     async function initCamera() {
+      setCameraStatus({ state: 'starting' });
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setCameraStatus({
+          state: 'error',
+          message: 'This browser only allows the camera on https:// or http://localhost addresses.'
+        });
+        return;
+      }
       try {
-        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        try {
           stream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              width: { ideal: 1920 },
-              height: { ideal: 1080 },
-              facingMode: 'user'
-            },
+            video: { width: { ideal: 1920 }, height: { ideal: 1080 }, facingMode: 'user' },
             audio: false
           });
-
-          if (videoRef.current) {
-            videoRef.current.srcObject = stream;
-            await videoRef.current.play();
-          }
-        } else {
-          startSimulatedFeed();
+        } catch (err) {
+          const name = (err as { name?: string })?.name;
+          if (name === 'NotAllowedError' || name === 'SecurityError') throw err;
+          // Some cameras reject the preferred settings: fall back to any camera
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
         }
-      } catch {
-        startSimulatedFeed();
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        const track = stream.getVideoTracks()[0];
+        track?.addEventListener('ended', () => {
+          setCameraStatus({ state: 'error', message: 'The camera was disconnected. Reconnect it, then press Retry.' });
+        });
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play().catch(() => {});
+        }
+        setCameraStatus({ state: 'ready' });
+      } catch (err) {
+        if (!cancelled) setCameraStatus({ state: 'error', message: explain(err) });
       }
-    }
-
-    function startSimulatedFeed() {
-      const canvas = simCanvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-
-      let frame = 0;
-      const renderSim = () => {
-        frame++;
-        const w = canvas.width;
-        const h = canvas.height;
-
-        const grad = ctx.createRadialGradient(w / 2, h / 2, 50, w / 2, h / 2, 700);
-        grad.addColorStop(0, '#1e293b');
-        grad.addColorStop(1, '#090d16');
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, w, h);
-
-        const headX = w / 2 + Math.sin(frame * 0.04) * 20;
-        const headY = h / 2 - 20 + Math.cos(frame * 0.05) * 10;
-
-        ctx.fillStyle = '#f59e0b';
-        ctx.beginPath();
-        ctx.ellipse(headX, headY + 220, 220, 140, 0, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.fillStyle = '#fef08a';
-        ctx.beginPath();
-        ctx.arc(headX, headY, 130, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.fillStyle = '#ef4444';
-        ctx.beginPath();
-        ctx.arc(headX - 85, headY + 30, 26, 0, Math.PI * 2);
-        ctx.arc(headX + 85, headY + 30, 26, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.fillStyle = '#0f172a';
-        ctx.beginPath();
-        ctx.arc(headX - 45, headY - 15, 18, 0, Math.PI * 2);
-        ctx.arc(headX + 45, headY - 15, 18, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.strokeStyle = '#0f172a';
-        ctx.lineWidth = 7;
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.arc(headX, headY + 25, 40, 0.2 * Math.PI, 0.8 * Math.PI);
-        ctx.stroke();
-
-        ctx.fillStyle = '#ffffff';
-        ctx.font = '900 32px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText('LIVE EVENT FEED', w / 2, h / 2 + 120);
-        ctx.font = '18px sans-serif';
-        ctx.fillStyle = '#94a3b8';
-        ctx.fillText('Strike your signature pose!', w / 2, h / 2 + 155);
-
-        animId = requestAnimationFrame(renderSim);
-      };
-      animId = requestAnimationFrame(renderSim);
     }
 
     initCamera();
 
     return () => {
-      if (stream) {
-        stream.getTracks().forEach((t) => t.stop());
-      }
-      if (animId) cancelAnimationFrame(animId);
+      cancelled = true;
+      if (stream) stream.getTracks().forEach((t) => t.stop());
     };
-  }, []);
+  }, [cameraAttempt]);
 
   // Listen to sync messages from the operator window
   useEffect(() => {
@@ -432,8 +400,17 @@ export const GuestDisplayScreen: React.FC = () => {
 
       if (msg.type === 'SYNC_STATE' && msg.payload) {
         if (msg.payload.cardState) {
-          setCardState(msg.payload.cardState);
-          cardStateRef.current = msg.payload.cardState;
+          // Countdown and flash are driven only by START_COUNTDOWN / CANCEL_COUNTDOWN / FLASH,
+          // so a state snapshot replayed to a freshly opened screen can't leave a stale
+          // countdown stuck on top of the card.
+          // Merged inside the state updater so a countdown that arrived a moment earlier
+          // (and hasn't rendered yet) is kept, not overwritten.
+          const incoming = msg.payload.cardState;
+          setCardState((prev) => {
+            const next = { ...incoming, countdownSeconds: prev.countdownSeconds, isFlashing: prev.isFlashing };
+            cardStateRef.current = next;
+            return next;
+          });
           setCompletedCard(null);
         }
         if (msg.payload.template) {
@@ -450,7 +427,8 @@ export const GuestDisplayScreen: React.FC = () => {
         const targetPhotoUrl = msg.payload.photoUrl !== undefined
           ? msg.payload.photoUrl
           : msg.payload.cardState?.photoUrl;
-        syncPhoto(targetPhotoUrl);
+        // undefined = photo unchanged (e.g. a capture still uploading); null = no photo
+        if (targetPhotoUrl !== undefined) syncPhoto(targetPhotoUrl);
       } else if (msg.type === 'START_COUNTDOWN' && msg.payload) {
         const secs = msg.payload.countdownSeconds ?? 3;
         setCardState((prev) => ({ ...prev, countdownSeconds: secs }));
@@ -483,12 +461,17 @@ export const GuestDisplayScreen: React.FC = () => {
         const videoEl =
           videoRef.current && videoRef.current.readyState >= 2 && videoRef.current.videoWidth > 0
             ? videoRef.current
-            : simCanvasRef.current;
+            : null;
 
-        if (videoEl) {
+        if (!videoEl) {
+          // No working camera: never upload a fake frame
+          setCardState((prev) => ({ ...prev, countdownSeconds: null }));
+          setCaptureNotice('No photo taken: the camera is not available on this screen.');
+          setTimeout(() => setCaptureNotice(null), 5000);
+        } else {
           const state = cardStateRef.current;
-          const vWidth = (videoEl as HTMLVideoElement).videoWidth || (videoEl as HTMLCanvasElement).width || 1280;
-          const vHeight = (videoEl as HTMLVideoElement).videoHeight || (videoEl as HTMLCanvasElement).height || 720;
+          const vWidth = videoEl.videoWidth || 1280;
+          const vHeight = videoEl.videoHeight || 720;
 
           let dataUrl = '';
           const chroma = state.chromaKey;
@@ -564,28 +547,39 @@ export const GuestDisplayScreen: React.FC = () => {
     };
   }, [syncPhoto, soundEnabled]);
 
+  // Set when anything shown on the card changes, so the render loop redraws once
+  const cardDirtyRef = useRef(true);
+
   useEffect(() => {
     cardStateRef.current = cardState;
     currentTemplateRef.current = currentTemplate;
     photoImageRef.current = photoImage;
+    cardDirtyRef.current = true;
   }, [cardState, currentTemplate, photoImage]);
 
-  // Continuous 60 FPS Canvas Render Loop
+  // Card render loop: every frame while the live camera preview runs; otherwise only
+  // when something changed, plus a slow 4 fps refresh so images that finish loading appear.
   useEffect(() => {
     let animId: number;
+    let lastDraw = 0;
 
-    const renderLoop = () => {
+    const renderLoop = (now: number) => {
       const canvas = canvasRef.current;
       if (canvas) {
         const ctx = canvas.getContext('2d');
-        if (ctx) {
-          const videoEl = videoRef.current && videoRef.current.readyState >= 2
-            ? videoRef.current
-            : simCanvasRef.current;
-
+        // Live camera preview when a real camera is running; otherwise the card shows
+        // the photo (or the default card art) instead of the simulated demo feed
+        const videoEl = videoRef.current && videoRef.current.readyState >= 2 ? videoRef.current : null;
+        // The guest screen decides live view itself: the camera shows while guests pose
+        // (no photo yet, or during the countdown); otherwise the photo or default art shows.
+        const cs = cardStateRef.current;
+        const live = Boolean(videoEl && (!photoImageRef.current || (cs.countdownSeconds !== null && cs.countdownSeconds !== undefined)));
+        if (ctx && (live || cardDirtyRef.current || now - lastDraw > 250)) {
+          cardDirtyRef.current = false;
+          lastDraw = now;
           renderCardToCanvas(
             ctx,
-            cardStateRef.current,
+            { ...cs, isLiveViewActive: live },
             currentTemplateRef.current,
             photoImageRef.current,
             videoEl
@@ -612,20 +606,16 @@ export const GuestDisplayScreen: React.FC = () => {
         muted
         className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
       />
-      <canvas
-        ref={simCanvasRef}
-        width={1280}
-        height={720}
-        className="hidden"
-      />
 
       {/* Shutter Camera Flash Overlay */}
       {cardState.isFlashing && (
         <div className="fixed inset-0 z-50 bg-white pointer-events-none transition-opacity duration-150 opacity-100" />
       )}
 
-      {/* Dynamic 8-Bit Overworld Pokémon Environment or Arena Background */}
-      {bgTheme === '8bit_overworld' ? (
+      {/* Background: animated pixel sky (default), 8-bit forest overworld, or arena */}
+      {bgTheme === 'sky_meadow' ? (
+        <SkyMeadowBackground />
+      ) : bgTheme === '8bit_overworld' ? (
         <>
           <PokemonEnvironmentBackground soundEnabled={soundEnabled} isPortrait={isPortrait} />
           <DynamicWeatherSystem mode={weatherMode} showSelector={false} />
@@ -672,7 +662,8 @@ export const GuestDisplayScreen: React.FC = () => {
             <span className={`w-2 h-2 rounded-full ${isSynced ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400'}`} />
           </div>
 
-          {/* Weather Effect Toggle (Petals -> Leaves -> Rain -> Clouds) */}
+          {/* Weather Effect Toggle (Petals -> Leaves -> Rain -> Clouds), only for the 8-bit forest */}
+          {bgTheme === '8bit_overworld' && (
           <button
             type="button"
             onClick={() => {
@@ -688,17 +679,18 @@ export const GuestDisplayScreen: React.FC = () => {
               {weatherMode}
             </span>
           </button>
+          )}
 
           {/* Theme Mode Toggle (8-Bit Overworld vs Dark Stadium Arena) */}
           <button
             type="button"
-            onClick={() => setBgTheme((prev) => (prev === '8bit_overworld' ? 'arena' : '8bit_overworld'))}
+            onClick={() => setBgTheme((prev) => BG_THEMES[(BG_THEMES.indexOf(prev) + 1) % BG_THEMES.length])}
             className="h-8 sm:h-9 px-2 sm:px-3 rounded-xl bg-purple-900/80 hover:bg-purple-800 border-2 border-purple-400 flex items-center gap-1.5 transition-colors cursor-pointer text-purple-200 shadow"
-            title="Toggle Background Theme (8-Bit Route / Arena)"
+            title="Change background (Sky / 8-Bit / Arena)"
           >
             <Palette className="w-3.5 h-3.5 text-purple-300" />
             <span className="hidden lg:inline text-[9px] sm:text-[10px] font-pixel">
-              {bgTheme === '8bit_overworld' ? '8-BIT' : 'ARENA'}
+              {BG_THEME_LABELS[bgTheme]}
             </span>
           </button>
 
@@ -793,17 +785,17 @@ export const GuestDisplayScreen: React.FC = () => {
           className="relative transition-all duration-150 shrink-0 flex items-center justify-center"
         >
           {/* Card Presentation Container with Stadium Pedestal Glow */}
-          <div className="relative w-full h-full rounded-[28px] shadow-[0_25px_80px_rgba(0,0,0,0.95),0_0_60px_rgba(255,203,5,0.12)] border border-white/20 bg-black flex items-center justify-center overflow-hidden">
+          <div style={{ borderRadius: CARD_CORNER_RADIUS_CSS }} className="relative w-full h-full shadow-[0_12px_26px_rgba(0,0,0,0.45)] border border-white/20 bg-black flex items-center justify-center overflow-hidden">
             <canvas
               ref={canvasRef}
-              width={750}
-              height={1050}
+              width={CARD_WIDTH_PX}
+              height={CARD_HEIGHT_PX}
               style={{
                 width: '100%',
                 height: '100%',
                 display: 'block'
               }}
-              className="bg-black block rounded-[28px]"
+              className="block"
             />
 
             {/* Subtle Holographic Foil Prism Sweep Overlay */}
@@ -818,6 +810,25 @@ export const GuestDisplayScreen: React.FC = () => {
             </div>
           </div>
 
+          {/* Camera problem / missed capture: shown over the card so the operator sees why */}
+          {(cameraStatus.state === 'error' || captureNotice) && (
+            <div className="absolute left-3 right-3 bottom-3 z-40 rounded-xl border-2 border-amber-400 bg-[#0d121d]/95 px-3 py-2.5 shadow-lg text-left">
+              {captureNotice && <p className="text-xs sm:text-sm font-semibold text-amber-300">{captureNotice}</p>}
+              {cameraStatus.state === 'error' && (
+                <div className="flex items-start gap-3">
+                  <p className="flex-1 text-xs sm:text-sm text-white leading-snug">{cameraStatus.message}</p>
+                  <button
+                    type="button"
+                    onClick={() => setCameraAttempt((n) => n + 1)}
+                    className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-black text-xs font-bold cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* LARGE 8-BIT RETRO COUNTDOWN RETICLE & PROMPT */}
           {cardState.countdownSeconds !== null && cardState.countdownSeconds >= 0 && (() => {
             const sec = cardState.countdownSeconds;
@@ -830,7 +841,7 @@ export const GuestDisplayScreen: React.FC = () => {
               : 'animate-countdown-tick';
 
             return (
-              <div className="absolute inset-0 bg-black/82 backdrop-blur-sm flex flex-col items-center justify-center text-center p-4 sm:p-8 z-30 rounded-[28px] overflow-hidden">
+              <div className="absolute inset-0 bg-black/82 backdrop-blur-sm flex flex-col items-center justify-center text-center p-4 sm:p-8 z-30 overflow-hidden">
                 {/* Spinning Stadium Target Ring with Shockwave & Animated Core */}
                 <div className="relative flex items-center justify-center">
                   {/* Expanding Shockwave Ring on 1 and 0 */}

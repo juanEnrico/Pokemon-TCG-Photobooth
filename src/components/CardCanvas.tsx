@@ -5,7 +5,8 @@
 
 import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { CardState, CardTemplateConfig } from '../types/card';
-import { renderCardToCanvas, getCachedTemplateImage } from '../utils/canvasRenderer';
+import { renderCardToCanvas, getCachedTemplateImage, getTemplateOverlayUrl, CARD_PLACEHOLDER_URL } from '../utils/canvasRenderer';
+import { CARD_WIDTH_PX, CARD_HEIGHT_PX, CARD_CORNER_RADIUS_CSS } from '../utils/cardLogic';
 
 interface CardCanvasProps {
   cardState: CardState;
@@ -36,7 +37,7 @@ export const CardCanvas: React.FC<CardCanvasProps> = ({
       if (active) setTemplateAssetCounter((c) => c + 1);
     };
 
-    const overlayUrl = template.overlayImageUrl || (template.id === 'supporter' ? '/templates/supporter_frame.png?v=6' : undefined);
+    const overlayUrl = getTemplateOverlayUrl(template);
     if (overlayUrl) {
       const img = getCachedTemplateImage(overlayUrl, onLoaded);
       if (img && img.complete) setTemplateAssetCounter((c) => c + 1);
@@ -45,6 +46,9 @@ export const CardCanvas: React.FC<CardCanvasProps> = ({
       const img = getCachedTemplateImage(template.backgroundImageUrl, onLoaded);
       if (img && img.complete) setTemplateAssetCounter((c) => c + 1);
     }
+    // Default card art shown until a photo is taken
+    const placeholder = getCachedTemplateImage(CARD_PLACEHOLDER_URL, onLoaded);
+    if (placeholder && placeholder.complete) setTemplateAssetCounter((c) => c + 1);
     return () => {
       active = false;
     };
@@ -101,7 +105,7 @@ export const CardCanvas: React.FC<CardCanvasProps> = ({
 
       const canvas = renderCanvasRef.current;
       const displayWidth = canvas?.clientWidth || 380;
-      const scaleFactor = 750 / displayWidth;
+      const scaleFactor = CARD_WIDTH_PX / displayWidth;
 
       onUpdateTransform({
         panX: Math.round(dragStartRef.current.startPanX + dx * scaleFactor),
@@ -134,14 +138,15 @@ export const CardCanvas: React.FC<CardCanvasProps> = ({
       <div className="relative cursor-grab active:cursor-grabbing">
         <canvas
           ref={renderCanvasRef}
-          width={750}
-          height={1050}
+          width={CARD_WIDTH_PX}
+          height={CARD_HEIGHT_PX}
           onMouseDown={handleMouseDown}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
           onMouseLeave={handleMouseUp}
           onWheel={handleWheel}
-          className="w-[330px] sm:w-[375px] md:w-[400px] aspect-[750/1050] rounded-[24px] shadow-[0_24px_64px_-12px_rgba(0,0,0,0.85)] border border-zinc-800 bg-zinc-950 block"
+          style={{ borderRadius: CARD_CORNER_RADIUS_CSS }}
+          className="w-[330px] sm:w-[375px] md:w-[400px] aspect-[744/1040] shadow-[0_24px_64px_-12px_rgba(0,0,0,0.85)] border border-zinc-800 bg-zinc-950 block"
         />
 
         {/* Animated Countdown Overlay (Pulses & scales sharply on 1 and 0) */}
@@ -156,7 +161,7 @@ export const CardCanvas: React.FC<CardCanvasProps> = ({
             : 'animate-countdown-tick';
 
           return (
-            <div className="absolute inset-0 rounded-[24px] bg-black/55 backdrop-blur-[2px] flex flex-col items-center justify-center pointer-events-none overflow-hidden">
+            <div style={{ borderRadius: CARD_CORNER_RADIUS_CSS }} className="absolute inset-0 bg-black/55 backdrop-blur-[2px] flex flex-col items-center justify-center pointer-events-none overflow-hidden">
               <div className="relative flex items-center justify-center">
                 {(isOne || isZero) && (
                   <div
